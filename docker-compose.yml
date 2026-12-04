@@ -1,0 +1,29 @@
+services:
+  mig-scheduler:
+    build: .
+    image: mig-scheduler-demo:1.0.0
+    container_name: mig-scheduler
+    ports:
+      - "8000:8000"
+    environment:
+      # 双卡，每卡 3 个 MIG 分区，可按需调整
+      MIG_CARDS: "2"
+      MIG_PARTITIONS_PER_CARD: "3"
+      MIG_DB_PATH: "/data/mig_scheduler.db"
+      MIG_EVENT_HISTORY: "500"
+    volumes:
+      - mig-data:/data
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/healthz').status==200 else 1)"
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+
+volumes:
+  mig-data:
