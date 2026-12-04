@@ -45,3 +45,27 @@ async def started_scheduler(settings):
         yield s
     finally:
         await s.shutdown()
+
+
+@pytest.fixture()
+async def api_client(tmp_db_path):
+    """通过 ASGI 传输层打真实路由的 HTTP 客户端（独立临时 SQLite）。"""
+    from httpx import ASGITransport, AsyncClient
+
+    from app.main import build_app
+
+    api_settings = Settings(
+        cards=2,
+        partitions_per_card=3,
+        db_path=tmp_db_path,
+        event_history=200,
+    )
+    app = build_app(api_settings)
+    transport = ASGITransport(app=app)
+    lifespan_ctx = app.router.lifespan_context(app)
+    await lifespan_ctx.__aenter__()
+    try:
+        async with AsyncClient(transport=transport, base_url="http://test") as ac:
+            yield ac
+    finally:
+        await lifespan_ctx.__aexit__(None, None, None)

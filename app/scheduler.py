@@ -30,6 +30,10 @@ class PartitionAllocatedError(Exception):
     """对已分配分区发起探测时抛出。"""
 
 
+class AlertCardConflict(Exception):
+    """同一告警号已登记到另一张卡（原号换卡）。"""
+
+
 @dataclass
 class PartitionRuntime:
     card_id: int
@@ -103,11 +107,13 @@ class Scheduler:
                 "SQLite 中存在当前拓扑无法识别的活跃分配，请调整卡/分区配置或清理数据库："
                 + ", ".join(orphans)
             )
+        alert_count = await self._db.count_alerts()
         self._emit(
             "scheduler_started",
             detail=(
                 f"启动完成：{self._cards} 张卡 x {self._partitions_per_card} 个分区，"
-                f"从 SQLite 恢复 {len(rows)} 条活跃分配"
+                f"从 SQLite 恢复 {len(rows)} 条活跃分配；"
+                f"另有 {alert_count} 条 GPU 故障告警登记可按告警号回查"
             ),
         )
 
@@ -118,7 +124,11 @@ class Scheduler:
         await self._db.close()
 
     async def reset(self) -> None:
-        """演练重置：取消在途探测、清空分配历史、全部分区回到 unknown。"""
+        """演练重置：取消在途探测、清空分配历史、全部分区回到 unknown。
+
+        GPU 故障告警记录与其冻结名单快照不在清空范围内——重置后仍可按
+        告警号回查；回查时原分配台账行已被清空，条目统一标注为 ended。
+        """
         async with self._lock:
             for task in list(self._tasks):
                 task.cancel()
@@ -132,9 +142,13 @@ class Scheduler:
             self._pod_to_ref.clear()
             self._events.clear()
             self._event_seq = 0
+            alert_count = await self._db.count_alerts()
             self._emit(
                 "reset",
-                detail="演练环境已重置，分配历史已清空，全部分区回到 unknown",
+                detail=(
+                    "演练环境已重置，分配历史已清空，全部分区回到 unknown；"
+                    f"{alert_count} 条故障告警及冻结名单保留，仍可按告警号回查"
+                ),
             )
 
     # ------------------------------------------------------------------ #
@@ -147,6 +161,7 @@ class Scheduler:
         card_id: int | None = None,
         partition_id: int | None = None,
         pod_uid: str | None = None,
+        alert_no: str | None = None,
         generation: int | None = None,
         detail: str | None = None,
     ) -> None:
@@ -163,6 +178,7 @@ class Scheduler:
                 "partition_id": partition_id,
                 "partition_ref": ref,
                 "pod_uid": pod_uid,
+                "alert_no": alert_no,
                 "generation": generation,
                 "detail": detail,
             }
@@ -486,3 +502,206 @@ class Scheduler:
 
     async def list_allocations(self, active_only: bool) -> list[dict]:
         return await self._db.list_allocations(active_only)
+
+    # ------------------------------------------------------------------ #
+    # GPU 故障告警：登记冻结名单 + 按号回查标注原分配结局
+    # ------------------------------------------------------------------ #
+    @staticmethod
+    def _alert_item_view(
+        item: dict,
+        frozen_alloc: dict | None,
+        current_alloc: dict | None,
+    ) -> dict:
+        """把一条冻结快照条目与台账现状拼成回查视图。
+
+        状态判定以冻结时的 allocation 行 id 为准（分配发生次序的唯一身份）：
+        - 行仍在且 released_at 为空 -> active，原分配仍占着原分区；
+        - 行在但 released_at 非空 -> ended（正常释放），带回 released_at；
+        - 行已不存在 -> ended（演练重置清空了 allocations 台账）。
+
+        同一 Pod 释放后重新领到同一分区会产生新的 allocation 行，因此旧条目
+        永远是 ended；若该分区当前活跃分配恰好属于同一 Pod，则置
+        ``same_pod_reassigned=True`` 并附上当前分配。
+        """
+        if frozen_alloc is None:
+            status = "ended"
+            ended_at = None
+            end_reason = "ledger_cleared"
+        elif frozen_alloc.get("released_at"):
+            status = "ended"
+            ended_at = frozen_alloc["released_at"]
+            end_reason = "released"
+        else:
+            status = "active"
+            ended_at = None
+            end_reason = None
+
+        current_view = None
+        same_pod_reassigned = False
+        if current_alloc is not None:
+            current_view = {
+                "allocation_id": current_alloc["id"],
+                "pod_uid": current_alloc["pod_uid"],
+                "card_id": current_alloc["card_id"],
+                "partition_id": current_alloc["partition_id"],
+                "partition_ref": current_alloc["partition_ref"],
+                "allocated_at": current_alloc["allocated_at"],
+            }
+            if status == "ended" and current_alloc["pod_uid"] == item["pod_uid"]:
+                same_pod_reassigned = True
+
+        return {
+            # 规范字段
+            "pod_uid": item["pod_uid"],
+            "card_id": item["card_id"],
+            "partition_id": item["partition_id"],
+            "partition_ref": item["partition_ref"],
+            "allocation_id": item["allocation_id"],
+            "allocated_at": item["allocated_at"],
+            "status": status,
+            "ended_at": ended_at,
+            "end_reason": end_reason,
+            "still_occupying": status == "active",
+            "same_pod_reassigned": same_pod_reassigned,
+            "current_allocation": current_view,
+            # —— 字段命名兼容别名 —— #
+            "pod": item["pod_uid"],
+            "mig_partition_id": item["partition_id"],
+            "partition_no": item["partition_id"],
+            "state": status,
+            "is_active": status == "active",
+            "ended": status == "ended",
+        }
+
+    async def _build_alert_view(self, alert: dict) -> dict:
+        """从告警记录 + 冻结快照构造回查视图；名单内容只来自快照表。"""
+        snapshot_id = int(alert["snapshot_id"])
+        items = await self._db.list_snapshot_items(snapshot_id)
+        roster: list[dict] = []
+        active_count = 0
+        ended_count = 0
+        for item in items:
+            frozen_alloc = None
+            if item.get("allocation_id") is not None:
+                frozen_alloc = await self._db.get_allocation_by_id(
+                    int(item["allocation_id"])
+                )
+            current_alloc = await self._db.get_active_allocation_on_partition(
+                int(item["card_id"]), int(item["partition_id"])
+            )
+            view = self._alert_item_view(item, frozen_alloc, current_alloc)
+            roster.append(view)
+            if view["status"] == "active":
+                active_count += 1
+            else:
+                ended_count += 1
+
+        ref_count = await self._db.count_alerts_for_snapshot(snapshot_id)
+        alert_no = alert["alert_no"]
+        return {
+            # 规范字段
+            "alert_no": alert_no,
+            "card_id": int(alert["card_id"]),
+            "registered_at": alert["created_at"],
+            "snapshot_id": snapshot_id,
+            "snapshot_shared": ref_count > 1,
+            "roster": roster,
+            "roster_count": len(roster),
+            "active_count": active_count,
+            "ended_count": ended_count,
+            # —— 命名兼容别名：告警号 / 名单集合 —— #
+            "alert_id": alert_no,
+            "alert_number": alert_no,
+            "alarm_no": alert_no,
+            "items": roster,
+            "entries": roster,
+            "allocations": roster,
+            "members": roster,
+        }
+
+    async def register_alert(self, alert_no: str, card_id: int) -> dict:
+        """登记一条 GPU 故障告警并冻结该卡当前活跃分配名单。
+
+        - 同告警号 + 同卡重报：幂等返回首次登记的原名单（``replayed=True``）；
+        - 同告警号 + 换卡：抛 ``AlertCardConflict``（HTTP 409）；
+        - 不同告警号但卡归属集合未变：只新增告警记录，复用同一份快照；
+        - 快照 + 告警头在一个事务内提交，失败回滚，不留半张单。
+        """
+        alert_no = (alert_no or "").strip()
+        if not alert_no:
+            raise ValueError("告警号不能为空")
+        async with self._lock:
+            self._require_card(card_id)
+            now = _utcnow_iso()
+            result = await self._db.register_alert_atomic(
+                alert_no=alert_no, card_id=card_id, now=now
+            )
+
+            if result["outcome"] == "replayed":
+                alert = result["alert"]
+                if int(alert["card_id"]) != card_id:
+                    # 事务内已确认同号存在；服务层在加锁后再次判定换卡。
+                    raise AlertCardConflict(
+                        f"告警号 {alert_no} 已登记在卡号 {alert['card_id']} 上，"
+                        f"不能改挂到卡号 {card_id}；原名单保持不变"
+                    )
+                self._emit(
+                    "alert_replayed",
+                    card_id=card_id,
+                    alert_no=alert_no,
+                    detail=(
+                        f"告警 {alert_no} 原号同卡重报，沿用首次登记的名单快照 "
+                        f"#{alert['snapshot_id']}，不新增名单"
+                    ),
+                )
+                view = await self._build_alert_view(alert)
+                view.update(
+                    {
+                        "created": False,
+                        "replayed": True,
+                        "snapshot_reused": True,
+                    }
+                )
+                return view
+
+            alert = result["alert"]
+            reused = bool(result["snapshot_reused"])
+            self._emit(
+                "alert_registered",
+                card_id=card_id,
+                alert_no=alert_no,
+                detail=(
+                    f"告警 {alert_no} 已登记到卡 {card_id}：冻结 {result['roster_size']} "
+                    f"条活跃分配（Pod UID + MIG 分区号），快照 #{alert['snapshot_id']}"
+                    + ("；该卡归属未变，复用已有名单，只新增告警记录" if reused else "；新建名单快照")
+                ),
+            )
+            view = await self._build_alert_view(alert)
+            view.update(
+                {
+                    "created": True,
+                    "replayed": False,
+                    "snapshot_reused": reused,
+                }
+            )
+            return view
+
+    async def get_alert(self, alert_no: str) -> dict | None:
+        """按告警号回查冻结名单及每条原分配的结束标注；告警不存在返回 None。"""
+        alert_no = (alert_no or "").strip()
+        async with self._lock:
+            alert = await self._db.get_alert(alert_no)
+            if alert is None:
+                return None
+            return await self._build_alert_view(alert)
+
+    async def list_alerts(self) -> list[dict]:
+        """列出全部告警的回查视图（最新登记在前）。"""
+        async with self._lock:
+            rows = await self._db.list_alerts()
+            views = []
+            for row in rows:
+                view = await self._build_alert_view(row)
+                view.update({"created": False, "replayed": False, "snapshot_reused": False})
+                views.append(view)
+            return views
